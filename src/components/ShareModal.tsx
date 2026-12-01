@@ -27,6 +27,9 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     existingShare ? existingShare.is_active === 1 : true
   );
   const [expiresInHours, setExpiresInHours] = useState<string>('24');
+  const [maxViews, setMaxViews] = useState<string>(
+    existingShare?.max_views ? String(existingShare.max_views) : 'unlimited'
+  );
   const [passcode, setPasscode] = useState<string>('');
   const [clearPasscode, setClearPasscode] = useState<boolean>(false);
   const [saving, setSaving] = useState(false);
@@ -38,6 +41,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     if (existingShare) {
       setPermission(existingShare.permission);
       setIsActive(existingShare.is_active === 1);
+      setMaxViews(existingShare.max_views ? String(existingShare.max_views) : 'unlimited');
     }
   }, [existingShare]);
 
@@ -46,6 +50,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     setError(null);
     try {
       const parsedHours = expiresInHours === 'never' ? null : Number(expiresInHours);
+      const parsedMaxViews = maxViews === 'unlimited' ? null : Number(maxViews);
       const res = await fetch(`/api/files/${encodeURIComponent(file.id)}/share`, {
         method: 'POST',
         headers: {
@@ -56,6 +61,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
           permission,
           isActive: nextActive,
           expiresInHours: parsedHours,
+          maxViews: parsedMaxViews,
           passcode: passcode.trim() || undefined,
           clearPasscode,
         }),
@@ -168,8 +174,8 @@ export const ShareModal: React.FC<ShareModalProps> = ({
             </div>
           </div>
 
-          {/* Expiration & Status */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* Expiration, Max Views & Status */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="space-y-1.5">
               <label htmlFor="share-expiry" className="block text-xs font-semibold text-slate-700">
                 Link Expiration
@@ -188,6 +194,24 @@ export const ShareModal: React.FC<ShareModalProps> = ({
             </div>
 
             <div className="space-y-1.5">
+              <label htmlFor="share-max-views" className="block text-xs font-semibold text-slate-700">
+                Max Views Cap
+              </label>
+              <select
+                id="share-max-views"
+                value={maxViews}
+                onChange={(e) => setMaxViews(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="unlimited">Unlimited</option>
+                <option value="5">5 Views</option>
+                <option value="25">25 Views</option>
+                <option value="100">100 Views</option>
+                <option value="500">500 Views</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
               <span className="block text-xs font-semibold text-slate-700">Visibility State</span>
               <button
                 type="button"
@@ -198,7 +222,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({
                     : 'bg-slate-100 border-slate-300 text-slate-700'
                 }`}
               >
-                {isActive ? 'Public Link Enabled' : 'Paused (Private)'}
+                {isActive ? 'Enabled' : 'Paused'}
               </button>
             </div>
           </div>
@@ -264,8 +288,10 @@ export const ShareModal: React.FC<ShareModalProps> = ({
                 <span className="font-semibold text-slate-900">
                   Generated Share URL{share.has_passcode === 1 ? ' · Passcode Locked' : ''}
                 </span>
-                <span className="text-slate-500 tabular-nums">
-                  {share.access_count} {share.access_count === 1 ? 'view' : 'views'}
+                <span className="text-slate-500 font-mono tabular-nums">
+                  {share.max_views !== null
+                    ? `${share.access_count} / ${share.max_views} views`
+                    : `${share.access_count} ${share.access_count === 1 ? 'view' : 'views'}`}
                 </span>
               </div>
 

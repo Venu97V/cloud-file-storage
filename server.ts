@@ -41,12 +41,23 @@ const s3Client = IS_AWS_CONFIGURED
 
 const STORAGE_ROOT = path.resolve(process.cwd(), 'storage');
 const BUCKET_DIR = path.resolve(STORAGE_ROOT, 's3-bucket');
+const TMP_UPLOAD_DIR = path.resolve(STORAGE_ROOT, 'tmp-uploads');
 fs.mkdirSync(BUCKET_DIR, { recursive: true });
+fs.mkdirSync(TMP_UPLOAD_DIR, { recursive: true });
+
+// Clean up any orphaned temp upload staging files from prior runs
+for (const entry of fs.readdirSync(TMP_UPLOAD_DIR)) {
+  fs.rmSync(path.join(TMP_UPLOAD_DIR, entry), { force: true });
+}
 
 const DB_PATH = path.resolve(STORAGE_ROOT, 'cloud_vault.db');
 const db = new DatabaseSync(DB_PATH);
 
 db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
   PRAGMA foreign_keys = ON;
 
   CREATE TABLE IF NOT EXISTS users (
@@ -126,6 +137,22 @@ function ensureColumn(tableName: string, columnName: string, alterSql: string): 
 ensureColumn('files', 'is_starred', 'ALTER TABLE files ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0');
 ensureColumn('files', 'deleted_at', 'ALTER TABLE files ADD COLUMN deleted_at TEXT');
 ensureColumn('shared_links', 'passcode_hash', 'ALTER TABLE shared_links ADD COLUMN passcode_hash TEXT');
+ensureColumn('shared_links', 'max_views', 'ALTER TABLE shared_links ADD COLUMN max_views INTEGER');
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_files_user_deleted ON files(user_id, deleted_at, created_at);
+  CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
+  CREATE INDEX IF NOT EXISTS idx_shares_token ON shared_links(token);
+  CREATE INDEX IF NOT EXISTS idx_shares_file_user ON shared_links(file_id, user_id);
+  CREATE INDEX IF NOT EXISTS idx_sessions_user_expires ON sessions(user_id, expires_at);
+  CREATE INDEX IF NOT EXISTS idx_activity_user_created ON activity_logs(user_id, created_at);
+`);
+
+function pruneExpiredSessions(): void {
+  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date().toISOString());
+}
+pruneExpiredSessions();
+setInterval(pruneExpiredSessions, 30 * 60 * 1000).unref();
 
 interface UserRow {
   id: string;
@@ -161,6 +188,7 @@ interface ShareRow {
   is_active: number;
   expires_at: string | null;
   passcode_hash: string | null;
+  max_views: number | null;
   access_count: number;
   created_at: string;
 }
@@ -260,9 +288,113 @@ async function putObjectInStorage(s3Key: string, buffer: Buffer, mimeType: strin
     return `aws-s3://${AWS_S3_BUCKET_NAME}`;
   }
   const targetPath = resolveSafeBucketPath(s3Key);
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  fs.writeFileSync(targetPath, buffer);
+  await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+  await fs.promises.writeFile(targetPath, buffer);
   return 'local-s3-vault';
+}
+
+async function putFileStreamInStorage(s3Key: string, sourceFilePath: string, mimeType: string): Promise<string> {
+  if (s3Client && IS_AWS_CONFIGURED) {
+    const stream = fs.createReadStream(sourceFilePath);
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: AWS_S3_BUCKET_NAME,
+        Key: s3Key,
+        Body: stream,
+        ContentType: mimeType,
+      })
+    );
+    return `aws-s3://${AWS_S3_BUCKET_NAME}`;
+  }
+  const targetPath = resolveSafeBucketPath(s3Key);
+  await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+  await fs.promises.copyFile(sourceFilePath, targetPath);
+  return 'local-s3-vault';
+}
+
+function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+interface RateLimitOptions {
+  windowMs: number;
+  maxRequests: number;
+  keyFn?: (req: Request) => string;
+  errorMessage: string;
+}
+
+function createRateLimiter(options: RateLimitOptions) {
+  const hits = new Map<string, number[]>();
+
+  setInterval(() => {
+    const cutoff = Date.now() - options.windowMs;
+    for (const [key, timestamps] of hits.entries()) {
+      const recent = timestamps.filter((ts) => ts > cutoff);
+      if (recent.length === 0) {
+        hits.delete(key);
+      } else {
+        hits.set(key, recent);
+      }
+    }
+  }, Math.max(options.windowMs, 60_000)).unref();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const key = options.keyFn ? options.keyFn(req) : getClientIp(req);
+    const recent = (hits.get(key) || []).filter((ts) => ts > cutoff);
+
+    if (recent.length >= options.maxRequests) {
+      const oldestMs = recent[0] ?? now;
+      const retryAfterSec = Math.max(1, Math.ceil((oldestMs + options.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.setHeader('X-RateLimit-Limit', String(options.maxRequests));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.status(429).json({ error: options.errorMessage });
+      return;
+    }
+
+    recent.push(now);
+    hits.set(key, recent);
+    res.setHeader('X-RateLimit-Limit', String(options.maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, options.maxRequests - recent.length)));
+    next();
+  };
+}
+
+const lastShareActivityLogMs = new Map<string, number>();
+
+function logThrottledShareAccess(userId: string, shareId: string, fileName: string, note: string, isFirstView: boolean): void {
+  const now = Date.now();
+  const lastLogged = lastShareActivityLogMs.get(shareId) || 0;
+  if (isFirstView || now - lastLogged >= 60_000) {
+    lastShareActivityLogMs.set(shareId, now);
+    if (lastShareActivityLogMs.size > 5000) {
+      lastShareActivityLogMs.clear();
+    }
+    logActivity(userId, 'SHARE_ACCESSED', fileName, note);
+  }
+}
+
+function incrementShareAccessAtomically(shareId: string): boolean {
+  const result = db
+    .prepare(
+      `UPDATE shared_links
+       SET access_count = access_count + 1
+       WHERE id = ? AND is_active = 1 AND (max_views IS NULL OR access_count < max_views)`
+    )
+    .run(shareId);
+  return result.changes > 0;
 }
 
 async function deleteObjectFromStorage(s3Key: string, storageBackend: string): Promise<void> {
@@ -489,12 +621,44 @@ async function seedDemoFilesIfEmpty(userId: string): Promise<void> {
 }
 
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, TMP_UPLOAD_DIR),
+    filename: (_req, file, cb) => {
+      const unique = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+      cb(null, `${unique}_${sanitizeFilename(file.originalname)}`);
+    },
+  }),
   limits: { fileSize: MAX_FILE_SIZE_BYTES },
+});
+
+const authRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 30,
+  errorMessage: 'Too many authentication attempts. Please wait a few minutes and try again.',
+});
+
+const publicShareRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 120,
+  errorMessage: 'High share traffic from your network. Please wait a moment before retrying.',
+});
+
+const unlockRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 10,
+  keyFn: (req) => `${getClientIp(req)}:${req.params.token}`,
+  errorMessage: 'Too many passcode attempts for this shared link. Try again in a few minutes.',
+});
+
+const objectAccessRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 180,
+  errorMessage: 'Download rate limit reached. Please retry in a few seconds.',
 });
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json());
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -503,10 +667,13 @@ async function startServer(): Promise<void> {
       storageMode: IS_AWS_CONFIGURED ? 'aws-s3' : 'local-s3-vault',
       region: AWS_REGION,
       bucketName: IS_AWS_CONFIGURED ? AWS_S3_BUCKET_NAME : 'nimbusvault-local-s3-bucket',
+      walMode: true,
+      rateLimiting: true,
+      diskStreamedUploads: true,
     });
   });
 
-  app.post('/api/auth/register', (req: Request, res: Response) => {
+  app.post('/api/auth/register', authRateLimiter, (req: Request, res: Response) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -545,7 +712,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', authRateLimiter, (req: Request, res: Response) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -714,8 +881,8 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/files/upload', requireAuth, upload.single('file'), async (req: AuthedRequest, res: Response) => {
+    const uploaded = req.file;
     try {
-      const uploaded = req.file;
       if (!uploaded) {
         res.status(400).json({ error: 'No file received.' });
         return;
@@ -755,10 +922,10 @@ async function startServer(): Promise<void> {
       const fileId = crypto.randomUUID();
       const safeName = sanitizeFilename(uploaded.originalname);
       const s3Key = `users/${userId}/${fileId.slice(0, 8)}_${safeName}`;
-      const sha256 = crypto.createHash('sha256').update(uploaded.buffer).digest('hex');
+      const sha256 = await computeFileSha256(uploaded.path);
       const mimeType = uploaded.mimetype || 'application/octet-stream';
       const category = detectCategory(safeName, mimeType);
-      const storageBackend = await putObjectInStorage(s3Key, uploaded.buffer, mimeType);
+      const storageBackend = await putFileStreamInStorage(s3Key, uploaded.path, mimeType);
       const createdAt = new Date().toISOString();
 
       db.prepare(
@@ -784,6 +951,10 @@ async function startServer(): Promise<void> {
     } catch (err) {
       console.error('Upload error:', err);
       res.status(500).json({ error: 'Cloud upload failed. Please try again.' });
+    } finally {
+      if (uploaded?.path) {
+        await fs.promises.unlink(uploaded.path).catch(() => {});
+      }
     }
   });
 
@@ -992,7 +1163,7 @@ async function startServer(): Promise<void> {
     const shares = db
       .prepare(
         `SELECT sl.id, sl.token, sl.file_id, sl.user_id, sl.permission, sl.is_active,
-                sl.expires_at, sl.access_count, sl.created_at,
+                sl.expires_at, sl.max_views, sl.access_count, sl.created_at,
                 CASE WHEN sl.passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS has_passcode,
                 f.original_name, f.size_bytes, f.category, f.mime_type, f.s3_key
          FROM shared_links sl
@@ -1020,6 +1191,16 @@ async function startServer(): Promise<void> {
       : null;
     const expiresAt = expiresHours ? new Date(Date.now() + expiresHours * 3600 * 1000).toISOString() : null;
 
+    let maxViews: number | null = null;
+    if (req.body?.maxViews !== null && req.body?.maxViews !== undefined) {
+      const parsedMax = Number(req.body.maxViews);
+      if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 1_000_000) {
+        res.status(400).json({ error: 'Max views must be an integer between 1 and 1,000,000.' });
+        return;
+      }
+      maxViews = parsedMax;
+    }
+
     const rawPasscode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
     const clearPasscode = req.body?.clearPasscode === true;
     if (rawPasscode && rawPasscode.length < 4) {
@@ -1039,12 +1220,12 @@ async function startServer(): Promise<void> {
           : existing.passcode_hash;
 
       db.prepare(
-        'UPDATE shared_links SET permission = ?, is_active = ?, expires_at = ?, passcode_hash = ? WHERE id = ?'
-      ).run(permission, isActive, expiresAt, nextPasscodeHash, existing.id);
+        'UPDATE shared_links SET permission = ?, is_active = ?, expires_at = ?, passcode_hash = ?, max_views = ? WHERE id = ?'
+      ).run(permission, isActive, expiresAt, nextPasscodeHash, maxViews, existing.id);
 
       const updated = db
         .prepare(
-          `SELECT id, token, file_id, user_id, permission, is_active, expires_at, access_count, created_at,
+          `SELECT id, token, file_id, user_id, permission, is_active, expires_at, max_views, access_count, created_at,
                   CASE WHEN passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS has_passcode
            FROM shared_links WHERE id = ?`
         )
@@ -1054,7 +1235,7 @@ async function startServer(): Promise<void> {
         req.user!.id,
         'SHARE_UPDATED',
         file.original_name,
-        `${permission === 'download' ? 'View & Download' : 'View Only'}${nextPasscodeHash ? ' · Passcode Protected' : ''}`
+        `${permission === 'download' ? 'View & Download' : 'View Only'}${nextPasscodeHash ? ' · Passcode Protected' : ''}${maxViews ? ` · Max ${maxViews} views` : ''}`
       );
       res.json({ share: updated });
       return;
@@ -1066,13 +1247,13 @@ async function startServer(): Promise<void> {
     const passcodeHash = rawPasscode ? hashPassword(rawPasscode) : null;
 
     db.prepare(
-      `INSERT INTO shared_links (id, token, file_id, user_id, permission, is_active, expires_at, passcode_hash, access_count, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-    ).run(id, token, req.params.id, req.user!.id, permission, isActive, expiresAt, passcodeHash, createdAt);
+      `INSERT INTO shared_links (id, token, file_id, user_id, permission, is_active, expires_at, passcode_hash, max_views, access_count, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+    ).run(id, token, req.params.id, req.user!.id, permission, isActive, expiresAt, passcodeHash, maxViews, createdAt);
 
     const created = db
       .prepare(
-        `SELECT id, token, file_id, user_id, permission, is_active, expires_at, access_count, created_at,
+        `SELECT id, token, file_id, user_id, permission, is_active, expires_at, max_views, access_count, created_at,
                 CASE WHEN passcode_hash IS NOT NULL THEN 1 ELSE 0 END AS has_passcode
          FROM shared_links WHERE id = ?`
       )
@@ -1082,7 +1263,7 @@ async function startServer(): Promise<void> {
       req.user!.id,
       'SHARE_CREATED',
       file.original_name,
-      `Created ${permission === 'download' ? 'downloadable' : 'view-only'} share link${passcodeHash ? ' with passcode' : ''}`
+      `Created ${permission === 'download' ? 'downloadable' : 'view-only'} share link${passcodeHash ? ' with passcode' : ''}${maxViews ? ` (max ${maxViews} views)` : ''}`
     );
     res.status(201).json({ share: created });
   });
@@ -1107,7 +1288,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  app.get('/api/shared/:token', async (req: Request, res: Response) => {
+  app.get('/api/shared/:token', publicShareRateLimiter, async (req: Request, res: Response) => {
     try {
       const share = db
         .prepare('SELECT * FROM shared_links WHERE token = ?')
@@ -1125,6 +1306,11 @@ async function startServer(): Promise<void> {
 
       if (share.expires_at && new Date(share.expires_at).getTime() < Date.now()) {
         res.status(403).json({ error: 'This share link has expired.' });
+        return;
+      }
+
+      if (share.max_views !== null && share.access_count >= share.max_views) {
+        res.status(403).json({ error: 'This share link has reached its maximum view limit.' });
         return;
       }
 
@@ -1153,14 +1339,27 @@ async function startServer(): Promise<void> {
           },
           permission: share.permission,
           expiresAt: share.expires_at,
+          maxViews: share.max_views,
+          accessCount: share.access_count,
           viewUrl: null,
           downloadUrl: null,
         });
         return;
       }
 
-      db.prepare('UPDATE shared_links SET access_count = access_count + 1 WHERE id = ?').run(share.id);
-      logActivity(file.user_id, 'SHARE_ACCESSED', file.original_name, 'Public share link viewed');
+      const incremented = incrementShareAccessAtomically(share.id);
+      if (!incremented) {
+        res.status(403).json({ error: 'This share link has reached its maximum view limit or was disabled.' });
+        return;
+      }
+
+      logThrottledShareAccess(
+        file.user_id,
+        share.id,
+        file.original_name,
+        'Public share link viewed',
+        share.access_count === 0
+      );
 
       const inlineSigned = await createPresignedObjectUrl(file, 'inline', PRESIGN_TTL_SECONDS);
       const downloadSigned =
@@ -1180,6 +1379,8 @@ async function startServer(): Promise<void> {
         },
         permission: share.permission,
         expiresAt: share.expires_at,
+        maxViews: share.max_views,
+        accessCount: share.access_count + 1,
         viewUrl: inlineSigned.url,
         downloadUrl: downloadSigned?.url || null,
       });
@@ -1189,7 +1390,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/shared/:token/unlock', async (req: Request, res: Response) => {
+  app.post('/api/shared/:token/unlock', unlockRateLimiter, async (req: Request, res: Response) => {
     try {
       const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
       const share = db
@@ -1202,6 +1403,10 @@ async function startServer(): Promise<void> {
       }
       if (share.expires_at && new Date(share.expires_at).getTime() < Date.now()) {
         res.status(403).json({ error: 'This share link has expired.' });
+        return;
+      }
+      if (share.max_views !== null && share.access_count >= share.max_views) {
+        res.status(403).json({ error: 'This share link has reached its maximum view limit.' });
         return;
       }
       if (share.passcode_hash && !verifyPassword(passcode, share.passcode_hash)) {
@@ -1221,8 +1426,19 @@ async function startServer(): Promise<void> {
         | { name: string }
         | undefined;
 
-      db.prepare('UPDATE shared_links SET access_count = access_count + 1 WHERE id = ?').run(share.id);
-      logActivity(file.user_id, 'SHARE_ACCESSED', file.original_name, 'Passcode-protected share link unlocked');
+      const incremented = incrementShareAccessAtomically(share.id);
+      if (!incremented) {
+        res.status(403).json({ error: 'This share link has reached its maximum view limit or was disabled.' });
+        return;
+      }
+
+      logThrottledShareAccess(
+        file.user_id,
+        share.id,
+        file.original_name,
+        'Passcode-protected share link unlocked',
+        share.access_count === 0
+      );
 
       const inlineSigned = await createPresignedObjectUrl(file, 'inline', PRESIGN_TTL_SECONDS);
       const downloadSigned =
@@ -1242,6 +1458,8 @@ async function startServer(): Promise<void> {
         },
         permission: share.permission,
         expiresAt: share.expires_at,
+        maxViews: share.max_views,
+        accessCount: share.access_count + 1,
         viewUrl: inlineSigned.url,
         downloadUrl: downloadSigned?.url || null,
       });
@@ -1252,7 +1470,7 @@ async function startServer(): Promise<void> {
   });
 
   // Serves local S3-vault objects strictly via validated HMAC-SHA256 presigned parameters
-  app.get('/api/s3-object/:fileId', (req: Request, res: Response) => {
+  app.get('/api/s3-object/:fileId', objectAccessRateLimiter, (req: Request, res: Response) => {
     const fileId = req.params.fileId;
     const expiresRaw = typeof req.query.expires === 'string' ? req.query.expires : '';
     const disposition = req.query.disposition === 'inline' ? 'inline' : 'attachment';
@@ -1264,7 +1482,9 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const file = db.prepare('SELECT * FROM files WHERE id = ?').get(fileId) as FileRow | undefined;
+    const file = db
+      .prepare('SELECT * FROM files WHERE id = ? AND deleted_at IS NULL')
+      .get(fileId) as FileRow | undefined;
     if (!file) {
       res.status(404).json({ error: 'Object not found.' });
       return;
@@ -1295,6 +1515,7 @@ async function startServer(): Promise<void> {
 
       res.setHeader('Content-Type', effectiveMime);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=30');
       if (disposition === 'inline' && (ext === '.svg' || ext === '.xml' || ext === '.html' || ext === '.htm')) {
         res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
       }

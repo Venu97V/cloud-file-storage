@@ -55,6 +55,7 @@ export interface ShareItem {
   permission: 'download' | 'view';
   is_active: number;
   expires_at: string | null;
+  max_views: number | null;
   has_passcode: number;
   access_count: number;
   created_at: string;
@@ -85,6 +86,8 @@ export interface PublicShareResponse {
   };
   permission: 'download' | 'view';
   expiresAt: string | null;
+  maxViews?: number | null;
+  accessCount?: number;
   viewUrl: string | null;
   downloadUrl: string | null;
 }

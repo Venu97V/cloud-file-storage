@@ -173,6 +173,22 @@ export const ArchitectureView: React.FC<ArchitectureViewProps> = ({ stats, files
               bound parameters to prevent SQL injection, and filenames are sanitized against path traversal.
             </p>
           </div>
+          <div className="flex items-start gap-2.5">
+            <ArrowRight className="w-3.5 h-3.5 text-blue-600 shrink-0 mt-0.5" />
+            <p>
+              <strong className="text-slate-900">High-Concurrency SQLite WAL & Atomic Caps:</strong> Write-Ahead
+              Logging (<span className="font-mono">WAL</span>), composite indexes, throttled audit logging, and atomic{' '}
+              <span className="font-mono">max_views</span> increments prevent lock errors under burst sharing traffic.
+            </p>
+          </div>
+          <div className="flex items-start gap-2.5">
+            <ArrowRight className="w-3.5 h-3.5 text-blue-600 shrink-0 mt-0.5" />
+            <p>
+              <strong className="text-slate-900">Rate Limiting & Direct S3 Bandwidth Offload:</strong> Sliding-window
+              rate limiters protect passcode unlock and share endpoints, uploads stream via temp disk without RAM bloat,
+              and AWS S3 presigned URLs offload download traffic directly to S3.
+            </p>
+          </div>
         </div>
       </div>
     </div>

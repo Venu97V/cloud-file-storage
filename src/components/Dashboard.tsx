@@ -1141,12 +1141,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         shares.map((s) => {
                           const isExpired =
                             s.expires_at !== null && new Date(s.expires_at).getTime() < Date.now();
+                          const isExhausted =
+                            s.max_views !== null && s.access_count >= s.max_views;
                           const statusText =
                             s.is_active !== 1
                               ? 'Paused'
                               : isExpired
                                 ? 'Expired'
-                                : 'Active';
+                                : isExhausted
+                                  ? 'Limit Reached'
+                                  : 'Active';
 
                           return (
                             <tr key={s.id} className="hover:bg-slate-50/70">
@@ -1170,7 +1174,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                   className={
                                     statusText === 'Active'
                                       ? 'text-emerald-700'
-                                      : statusText === 'Expired'
+                                      : statusText === 'Expired' || statusText === 'Limit Reached'
                                         ? 'text-amber-700'
                                         : 'text-slate-500'
                                   }
@@ -1179,7 +1183,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 </span>
                               </td>
                               <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700">
-                                {s.access_count}
+                                {s.max_views !== null ? `${s.access_count} / ${s.max_views}` : s.access_count}
                               </td>
                               <td className="py-3 px-4 text-right">
                                 <div className="inline-flex items-center gap-2">

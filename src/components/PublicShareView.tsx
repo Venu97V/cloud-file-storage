@@ -192,6 +192,9 @@ export const PublicShareView: React.FC<PublicShareViewProps> = ({
                 <p className="text-xs text-slate-500 tabular-nums">
                   Shared by {data.file.ownerName} · {data.file.category} · {formatBytes(data.file.sizeBytes)} · Uploaded{' '}
                   {formatDateTime(data.file.createdAt)}
+                  {data.maxViews !== null && data.maxViews !== undefined && data.accessCount !== undefined
+                    ? ` · View ${data.accessCount} of ${data.maxViews}`
+                    : ''}
                 </p>
               </div>
 

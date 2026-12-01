@@ -1,0 +1,6 @@
+{
+  "name": "NimbusVault — Cloud File Storage System",
+  "description": "Full-stack Cloud File Storage System demonstration with secure authentication, SQLite metadata storage, folder organization, presigned URLs, and AWS S3 integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

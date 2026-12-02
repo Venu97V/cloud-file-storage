@@ -26,6 +26,9 @@ import {
   Pencil,
   Activity,
   Lock,
+  Check,
+  AlertCircle,
+  Plus,
 } from 'lucide-react';
 import type {
   ActivityLogItem,
@@ -52,6 +55,18 @@ type ActiveNav = 'drive' | 'starred' | 'recent' | 'shares' | 'trash' | 'activity
 type CategoryFilter = 'All' | 'Documents' | 'Images' | 'Videos' | 'Code & Archives';
 type SortKey = 'newest' | 'name' | 'size';
 
+interface UploadQueueItem {
+  id: string;
+  file: File;
+  folderId: string | null;
+  folderName: string;
+  progress: number;
+  status: 'queued' | 'uploading' | 'completed' | 'error';
+  error?: string;
+}
+
+const MAX_CONCURRENT_UPLOADS = 3;
+
 export const Dashboard: React.FC<DashboardProps> = ({
   user,
   token,
@@ -77,9 +92,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   // Upload states
   const [dragActive, setDragActive] = useState(false);
-  const [uploadingFileName, setUploadingFileName] = useState<string | null>(null);
-  const [uploadQueueInfo, setUploadQueueInfo] = useState<{ current: number; total: number } | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadItems, setUploadItems] = useState<UploadQueueItem[]>([]);
+  const pendingQueueRef = useRef<UploadQueueItem[]>([]);
+  const activeWorkersRef = useRef<number>(0);
+  const xhrMapRef = useRef<Map<string, XMLHttpRequest>>(new Map());
+  const batchStatsRef = useRef<{ completed: number; failed: number }>({ completed: 0, failed: 0 });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef<number>(0);
 
@@ -205,64 +222,156 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   }
 
-  function uploadSingleFile(file: File): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const formData = new FormData();
-      formData.append('file', file);
-      if (selectedFolderId && activeNav === 'drive') {
-        formData.append('folderId', selectedFolderId);
-      }
+  const updateQueueItem = useCallback((id: string, patch: Partial<UploadQueueItem>) => {
+    setUploadItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  }, []);
 
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/files/upload');
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          setUploadProgress(Math.round((event.loaded / event.total) * 100));
+  const uploadQueuedItem = useCallback(
+    (item: UploadQueueItem): Promise<boolean> => {
+      return new Promise((resolve) => {
+        const formData = new FormData();
+        formData.append('file', item.file);
+        if (item.folderId) {
+          formData.append('folderId', item.folderId);
         }
-      };
 
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          resolve();
+        const xhr = new XMLHttpRequest();
+        xhrMapRef.current.set(item.id, xhr);
+        xhr.open('POST', '/api/files/upload');
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable) {
+            const pct = Math.min(99, Math.round((event.loaded / event.total) * 100));
+            updateQueueItem(item.id, { progress: pct });
+          }
+        };
+
+        xhr.onload = () => {
+          xhrMapRef.current.delete(item.id);
+          if (xhr.status >= 200 && xhr.status < 300) {
+            updateQueueItem(item.id, { status: 'completed', progress: 100, error: undefined });
+            resolve(true);
+          } else {
+            let msg = 'Upload failed.';
+            try {
+              const parsed = JSON.parse(xhr.responseText);
+              if (parsed.error) msg = parsed.error;
+            } catch {
+              // ignore JSON parse errors
+            }
+            updateQueueItem(item.id, { status: 'error', error: msg });
+            resolve(false);
+          }
+        };
+
+        xhr.onerror = () => {
+          xhrMapRef.current.delete(item.id);
+          updateQueueItem(item.id, { status: 'error', error: 'Network error during upload.' });
+          resolve(false);
+        };
+
+        xhr.onabort = () => {
+          xhrMapRef.current.delete(item.id);
+          resolve(false);
+        };
+
+        xhr.send(formData);
+      });
+    },
+    [token, updateQueueItem]
+  );
+
+  const pumpUploadQueue = useCallback(() => {
+    while (activeWorkersRef.current < MAX_CONCURRENT_UPLOADS && pendingQueueRef.current.length > 0) {
+      const nextItem = pendingQueueRef.current.shift();
+      if (!nextItem) break;
+
+      activeWorkersRef.current += 1;
+      updateQueueItem(nextItem.id, { status: 'uploading', progress: 0, error: undefined });
+
+      void uploadQueuedItem(nextItem).then(async (succeeded) => {
+        activeWorkersRef.current -= 1;
+        if (succeeded) {
+          batchStatsRef.current.completed += 1;
+          await fetchDashboardData();
         } else {
-          try {
-            const parsed = JSON.parse(xhr.responseText);
-            reject(new Error(parsed.error || 'Upload failed.'));
-          } catch {
-            reject(new Error('Upload failed.'));
+          batchStatsRef.current.failed += 1;
+        }
+
+        if (pendingQueueRef.current.length > 0) {
+          pumpUploadQueue();
+        } else if (activeWorkersRef.current === 0) {
+          const { completed, failed } = batchStatsRef.current;
+          batchStatsRef.current = { completed: 0, failed: 0 };
+          if (completed > 0 && failed === 0) {
+            showToast(
+              'success',
+              `Uploaded ${completed} ${completed === 1 ? 'file' : 'files'} to cloud storage.`
+            );
+          } else if (completed > 0 && failed > 0) {
+            showToast('error', `Uploaded ${completed} files; ${failed} failed.`);
+          } else if (failed > 0) {
+            showToast('error', `Failed to upload ${failed} ${failed === 1 ? 'file' : 'files'}.`);
           }
         }
-      };
+      });
+    }
+  }, [fetchDashboardData, updateQueueItem, uploadQueuedItem]);
 
-      xhr.onerror = () => reject(new Error('Network error during file upload.'));
-      xhr.send(formData);
-    });
+  function handleFilesSelected(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+
+    const targetFolderId = activeNav === 'drive' ? selectedFolderId : null;
+    const targetFolderName =
+      targetFolderId ? folders.find((f) => f.id === targetFolderId)?.name || 'Folder' : 'Root';
+
+    const newItems: UploadQueueItem[] = Array.from(fileList).map((file, idx) => ({
+      id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      folderId: targetFolderId,
+      folderName: targetFolderName,
+      progress: 0,
+      status: 'queued',
+    }));
+
+    pendingQueueRef.current.push(...newItems);
+    setUploadItems((prev) => [...newItems, ...prev]);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    pumpUploadQueue();
   }
 
-  async function handleFilesSelected(fileList: FileList | null) {
-    if (!fileList || fileList.length === 0) return;
-    const filesToUpload = Array.from(fileList);
+  function handleRetryUpload(itemId: string) {
+    const target = uploadItems.find((item) => item.id === itemId && item.status === 'error');
+    if (!target) return;
+    const resetItem: UploadQueueItem = { ...target, status: 'queued', progress: 0, error: undefined };
+    pendingQueueRef.current.push(resetItem);
+    updateQueueItem(itemId, { status: 'queued', progress: 0, error: undefined });
+    pumpUploadQueue();
+  }
 
-    for (let idx = 0; idx < filesToUpload.length; idx += 1) {
-      const file = filesToUpload[idx];
-      setUploadingFileName(file.name);
-      setUploadQueueInfo({ current: idx + 1, total: filesToUpload.length });
-      setUploadProgress(0);
-      try {
-        await uploadSingleFile(file);
-        showToast('success', `Uploaded "${file.name}" to cloud storage.`);
-      } catch (err) {
-        showToast('error', err instanceof Error ? err.message : `Failed to upload ${file.name}`);
-      }
+  function handleRetryAllFailed() {
+    const failedItems = uploadItems.filter((item) => item.status === 'error');
+    if (failedItems.length === 0) return;
+    for (const item of failedItems) {
+      pendingQueueRef.current.push({ ...item, status: 'queued', progress: 0, error: undefined });
+      updateQueueItem(item.id, { status: 'queued', progress: 0, error: undefined });
     }
+    pumpUploadQueue();
+  }
 
-    setUploadingFileName(null);
-    setUploadQueueInfo(null);
-    setUploadProgress(0);
-    if (fileInputRef.current) fileInputRef.current.value = '';
-    await fetchDashboardData();
+  function handleCancelOrRemoveUpload(itemId: string) {
+    pendingQueueRef.current = pendingQueueRef.current.filter((item) => item.id !== itemId);
+    const activeXhr = xhrMapRef.current.get(itemId);
+    if (activeXhr) {
+      activeXhr.abort();
+      xhrMapRef.current.delete(itemId);
+    }
+    setUploadItems((prev) => prev.filter((item) => item.id !== itemId));
+  }
+
+  function handleClearFinishedUploads() {
+    setUploadItems((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'uploading'));
   }
 
   async function handleDownload(file: FileItem) {
@@ -977,6 +1086,128 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </div>
           )}
 
+          {uploadItems.length > 0 && (
+            <section
+              aria-label="Multi-file upload queue"
+              className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+            >
+              <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <CloudUpload className="w-4 h-4 text-blue-600 shrink-0" />
+                  <h2 className="text-xs font-bold text-slate-900">
+                    Multi-File Upload Queue
+                  </h2>
+                  <span className="text-xs font-mono tabular-nums text-slate-500">
+                    {uploadItems.filter((i) => i.status === 'completed').length} / {uploadItems.length} uploaded
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-2.5 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-md transition-colors inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add More Files</span>
+                  </button>
+
+                  {uploadItems.some((i) => i.status === 'error') && (
+                    <button
+                      type="button"
+                      onClick={handleRetryAllFailed}
+                      className="px-2.5 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-md transition-colors inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Retry Failed</span>
+                    </button>
+                  )}
+
+                  {uploadItems.some((i) => i.status === 'completed' || i.status === 'error') && (
+                    <button
+                      type="button"
+                      onClick={handleClearFinishedUploads}
+                      className="px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-200/70 rounded-md transition-colors cursor-pointer"
+                    >
+                      Clear Finished
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
+                {uploadItems.map((item) => (
+                  <div key={item.id} className="px-4 py-2.5 flex items-center justify-between gap-4">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-900 truncate">{item.file.name}</span>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                          {formatBytes(item.file.size)} · {item.folderName}
+                        </span>
+                      </div>
+
+                      <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${
+                            item.status === 'error'
+                              ? 'bg-red-600'
+                              : item.status === 'completed'
+                                ? 'bg-emerald-600'
+                                : 'bg-blue-600'
+                          }`}
+                          style={{
+                            width: `${
+                              item.status === 'completed'
+                                ? 100
+                                : item.status === 'error'
+                                  ? 100
+                                  : item.progress
+                            }%`,
+                          }}
+                        />
+                      </div>
+
+                      {item.status === 'error' && item.error && (
+                        <p className="text-[11px] text-red-600">{item.error}</p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {item.status === 'completed' ? (
+                        <span className="text-[11px] font-semibold text-emerald-700 inline-flex items-center gap-1">
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Done</span>
+                        </span>
+                      ) : item.status === 'error' ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRetryUpload(item.id)}
+                          className="text-[11px] font-semibold text-red-700 hover:text-red-900 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <AlertCircle className="w-3.5 h-3.5" />
+                          <span>Retry</span>
+                        </button>
+                      ) : (
+                        <span className="text-[11px] font-mono tabular-nums font-semibold text-blue-700 w-16 text-right">
+                          {item.status === 'queued' ? 'Queued' : `${item.progress}%`}
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleCancelOrRemoveUpload(item.id)}
+                        aria-label={`Remove ${item.file.name} from upload queue`}
+                        className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
           {activeNav === 'architecture' && stats ? (
             <ArchitectureView stats={stats} files={files} />
           ) : activeNav === 'trash' ? (
@@ -1274,42 +1505,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </div>
                   <div className="space-y-0.5">
                     <p className="text-sm font-semibold text-slate-900">
-                      {uploadingFileName
-                        ? uploadQueueInfo && uploadQueueInfo.total > 1
-                          ? `Uploading (${uploadQueueInfo.current} of ${uploadQueueInfo.total}): ${uploadingFileName}`
-                          : `Uploading ${uploadingFileName}...`
-                        : activeFolder
-                          ? `Drag and drop files anywhere on the Dashboard to upload into "${activeFolder.name}"`
-                          : 'Drag and drop files anywhere on the Dashboard to upload to S3 storage'}
+                      {activeFolder
+                        ? `Drag and drop one or multiple files to upload into "${activeFolder.name}"`
+                        : 'Drag and drop one or multiple files anywhere on the Dashboard to upload'}
                     </p>
                     <p className="text-xs text-slate-500">
-                      Supports PDF, DOCX, CSV, TXT, PNG, JPG, MP4, ZIP, and source code up to 50 MB each
+                      Select multiple files at once (up to 50 MB each) · Concurrent uploads to S3 storage
                     </p>
                   </div>
                 </div>
 
-                {uploadingFileName ? (
-                  <div className="w-full sm:w-48 space-y-1 shrink-0">
-                    <div className="flex justify-between text-[11px] font-mono tabular-nums text-blue-700 font-semibold">
-                      <span>Uploading</span>
-                      <span>{uploadProgress}%</span>
-                    </div>
-                    <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-blue-600 transition-all"
-                        style={{ width: `${uploadProgress}%` }}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Browse Computer
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Select Multiple Files
+                </button>
               </div>
 
               {/* File Listing Section: Search, Category Filters & Sort */}

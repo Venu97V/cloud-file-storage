@@ -397,6 +397,66 @@ function incrementShareAccessAtomically(shareId: string): boolean {
   return result.changes > 0;
 }
 
+const pendingUploadBytes = new Map<string, number>();
+
+function reserveUserQuota(userId: string, quotaBytes: number, addBytes: number): boolean {
+  const usageRow = db
+    .prepare('SELECT COALESCE(SUM(size_bytes), 0) AS used FROM files WHERE user_id = ?')
+    .get(userId) as { used: number };
+  const inflight = pendingUploadBytes.get(userId) || 0;
+  if (usageRow.used + inflight + addBytes > quotaBytes) {
+    return false;
+  }
+  pendingUploadBytes.set(userId, inflight + addBytes);
+  return true;
+}
+
+function releaseUserQuota(userId: string, bytes: number): void {
+  const inflight = pendingUploadBytes.get(userId) || 0;
+  const remaining = Math.max(0, inflight - bytes);
+  if (remaining === 0) {
+    pendingUploadBytes.delete(userId);
+  } else {
+    pendingUploadBytes.set(userId, remaining);
+  }
+}
+
+async function storeUploadedFileForUser(
+  userId: string,
+  folderId: string | null,
+  uploaded: Express.Multer.File
+) {
+  const fileId = crypto.randomUUID();
+  const safeName = sanitizeFilename(uploaded.originalname);
+  const s3Key = `users/${userId}/${fileId.slice(0, 8)}_${safeName}`;
+  const sha256 = await computeFileSha256(uploaded.path);
+  const mimeType = uploaded.mimetype || 'application/octet-stream';
+  const category = detectCategory(safeName, mimeType);
+  const storageBackend = await putFileStreamInStorage(s3Key, uploaded.path, mimeType);
+  const createdAt = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO files (id, user_id, folder_id, original_name, s3_key, mime_type, category, size_bytes, sha256, storage_backend, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    fileId,
+    userId,
+    folderId,
+    uploaded.originalname,
+    s3Key,
+    mimeType,
+    category,
+    uploaded.size,
+    sha256,
+    storageBackend,
+    createdAt
+  );
+
+  const createdFile = db.prepare('SELECT * FROM files WHERE id = ?').get(fileId);
+  logActivity(userId, 'UPLOAD', uploaded.originalname, `Stored object at ${s3Key} (${storageBackend})`);
+  return createdFile;
+}
+
 async function deleteObjectFromStorage(s3Key: string, storageBackend: string): Promise<void> {
   if (s3Client && IS_AWS_CONFIGURED && storageBackend.startsWith('aws-s3://')) {
     await s3Client.send(
@@ -882,6 +942,9 @@ async function startServer(): Promise<void> {
 
   app.post('/api/files/upload', requireAuth, upload.single('file'), async (req: AuthedRequest, res: Response) => {
     const uploaded = req.file;
+    const userId = req.user!.id;
+    let reservedBytes = 0;
+
     try {
       if (!uploaded) {
         res.status(400).json({ error: 'No file received.' });
@@ -896,15 +959,48 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const userId = req.user!.id;
-      const usageRow = db
-        .prepare('SELECT COALESCE(SUM(size_bytes), 0) AS used FROM files WHERE user_id = ?')
-        .get(userId) as { used: number };
-
-      if (usageRow.used + uploaded.size > req.user!.quotaBytes) {
+      if (!reserveUserQuota(userId, req.user!.quotaBytes, uploaded.size)) {
         res.status(413).json({
           error: 'Upload exceeds your 500 MB cloud storage quota. Delete unused files to free space.',
         });
+        return;
+      }
+      reservedBytes = uploaded.size;
+
+      const folderIdRaw = typeof req.body?.folderId === 'string' && req.body.folderId.trim() ? req.body.folderId.trim() : null;
+      if (folderIdRaw) {
+        const folderExists = db
+          .prepare('SELECT id FROM folders WHERE id = ? AND user_id = ?')
+          .get(folderIdRaw, userId);
+        if (!folderExists) {
+          res.status(400).json({ error: 'Target folder does not exist.' });
+          return;
+        }
+      }
+
+      const createdFile = await storeUploadedFileForUser(userId, folderIdRaw, uploaded);
+      res.status(201).json({ file: createdFile });
+    } catch (err) {
+      console.error('Upload error:', err);
+      res.status(500).json({ error: 'Cloud upload failed. Please try again.' });
+    } finally {
+      if (reservedBytes > 0) {
+        releaseUserQuota(userId, reservedBytes);
+      }
+      if (uploaded?.path) {
+        await fs.promises.unlink(uploaded.path).catch(() => {});
+      }
+    }
+  });
+
+  app.post('/api/files/upload-batch', requireAuth, upload.array('files', 20), async (req: AuthedRequest, res: Response) => {
+    const files = Array.isArray(req.files) ? (req.files as Express.Multer.File[]) : [];
+    const userId = req.user!.id;
+    const reservedPerFile = new Map<string, number>();
+
+    try {
+      if (files.length === 0) {
+        res.status(400).json({ error: 'No files received.' });
         return;
       }
 
@@ -919,42 +1015,67 @@ async function startServer(): Promise<void> {
         }
       }
 
-      const fileId = crypto.randomUUID();
-      const safeName = sanitizeFilename(uploaded.originalname);
-      const s3Key = `users/${userId}/${fileId.slice(0, 8)}_${safeName}`;
-      const sha256 = await computeFileSha256(uploaded.path);
-      const mimeType = uploaded.mimetype || 'application/octet-stream';
-      const category = detectCategory(safeName, mimeType);
-      const storageBackend = await putFileStreamInStorage(s3Key, uploaded.path, mimeType);
-      const createdAt = new Date().toISOString();
+      const uploadedRecords: unknown[] = [];
+      const failedItems: Array<{ name: string; error: string }> = [];
 
-      db.prepare(
-        `INSERT INTO files (id, user_id, folder_id, original_name, s3_key, mime_type, category, size_bytes, sha256, storage_backend, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        fileId,
-        userId,
-        folderIdRaw,
-        uploaded.originalname,
-        s3Key,
-        mimeType,
-        category,
-        uploaded.size,
-        sha256,
-        storageBackend,
-        createdAt
+      const validQueue: Express.Multer.File[] = [];
+      for (const item of files) {
+        const ext = path.extname(item.originalname).toLowerCase();
+        if (!ALLOWED_EXTENSIONS.has(ext)) {
+          failedItems.push({
+            name: item.originalname,
+            error: `File type "${ext || 'unknown'}" is not permitted.`,
+          });
+          continue;
+        }
+        if (!reserveUserQuota(userId, req.user!.quotaBytes, item.size)) {
+          failedItems.push({
+            name: item.originalname,
+            error: 'Exceeds your 500 MB cloud storage quota.',
+          });
+          continue;
+        }
+        reservedPerFile.set(item.path, item.size);
+        validQueue.push(item);
+      }
+
+      await Promise.all(
+        validQueue.map(async (item) => {
+          try {
+            const record = await storeUploadedFileForUser(userId, folderIdRaw, item);
+            uploadedRecords.push(record);
+          } catch (err) {
+            console.error(`Batch upload error for ${item.originalname}:`, err);
+            failedItems.push({ name: item.originalname, error: 'Storage upload failed.' });
+          }
+        })
       );
 
-      const createdFile = db.prepare('SELECT * FROM files WHERE id = ?').get(fileId);
-      logActivity(userId, 'UPLOAD', uploaded.originalname, `Stored object at ${s3Key} (${storageBackend})`);
-      res.status(201).json({ file: createdFile });
-    } catch (err) {
-      console.error('Upload error:', err);
-      res.status(500).json({ error: 'Cloud upload failed. Please try again.' });
-    } finally {
-      if (uploaded?.path) {
-        await fs.promises.unlink(uploaded.path).catch(() => {});
+      if (uploadedRecords.length === 0) {
+        res.status(400).json({
+          error: failedItems[0]?.error || 'No files could be uploaded.',
+          uploaded: [],
+          failed: failedItems,
+        });
+        return;
       }
+
+      res.status(201).json({
+        uploaded: uploadedRecords,
+        failed: failedItems,
+        uploadedCount: uploadedRecords.length,
+        failedCount: failedItems.length,
+      });
+    } catch (err) {
+      console.error('Batch upload error:', err);
+      res.status(500).json({ error: 'Batch cloud upload failed. Please try again.' });
+    } finally {
+      for (const bytes of reservedPerFile.values()) {
+        releaseUserQuota(userId, bytes);
+      }
+      await Promise.all(
+        files.map((item) => (item.path ? fs.promises.unlink(item.path).catch(() => {}) : Promise.resolve()))
+      );
     }
   });
 
@@ -1530,9 +1651,16 @@ async function startServer(): Promise<void> {
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'LIMIT_FILE_SIZE') {
-      res.status(413).json({ error: 'File exceeds maximum 50 MB upload size limit.' });
-      return;
+    if (err && typeof err === 'object' && 'code' in err) {
+      const errCode = (err as { code?: string }).code;
+      if (errCode === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'File exceeds maximum 50 MB upload size limit.' });
+        return;
+      }
+      if (errCode === 'LIMIT_FILE_COUNT') {
+        res.status(400).json({ error: 'You can upload up to 20 files per batch.' });
+        return;
+      }
     }
     console.error('Unhandled API error:', err);
     res.status(500).json({ error: 'Internal server error.' });
